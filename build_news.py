@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""qiminxing daily news-01 rebuild.
+
+Usage:
+    python3 build_news.py --site /www/wwwroot/hbqmx.eu.org \
+        --article articles/2026-12-04.json
+
+Replaces pages/news-01.html with the article from the JSON file (same
+template, new title/meta/body/dates), then sweeps the new title/date into
+every other place that references news-01 (index.html news list, the
+"more news" sidebars in news-02..05, sitemap-html.html) and bumps
+sitemap.xml lastmod for news-01 to the article date (changefreq daily).
+
+Only writes files it actually changes. Exits non-zero on any failed check.
+After a successful run, files it wrote are chown www:www + chmod 644 when
+run as root (safe no-op otherwise); pass --no-chown to skip.
+"""
+import argparse
+import html as htmlmod
+import json
+import os
+import re
+import subprocess
+import sys
+
+SITE_SUFFIX = " - 财税资讯 - 湖北企民星财税服务有限公司"
+SWEEP_FILES = [
+    "index.html",
+    "pages/news-02.html",
+    "pages/news-03.html",
+    "pages/news-04.html",
+    "pages/news-05.html",
+    "pages/sitemap-html.html",
+]
+
+
+def esc(text):
+    return htmlmod.escape(text, quote=False)
+
+
+def body_html(article):
+    parts = [f'<div class="lead">{esc(article["lead"])}</div>']
+    for sec in article["sections"]:
+        parts.append(f'<h2>{esc(sec["heading"])}</h2>')
+        items = "".join(f"<li>{esc(b)}</li>" for b in sec["bullets"])
+        parts.append(f"<ul>{items}</ul>")
+    parts.append(f'<div class="tip"><b>实务提示：</b>{esc(article["tip"])}</div>')
+    parts.append(
+        f'<div class="srcnote">{esc(article["srcnote"])}<br>本文为一般性政策梳理，'
+        "不构成针对具体事项的专业意见；办理时请以主管部门最新口径为准。</div>"
+    )
+    return "".join(parts)
+
+
+def sub_once(pattern, repl, text, label):
+    new, n = re.subn(pattern, repl, text, count=1)
+    if n != 1:
+        raise SystemExit(f"FAIL: {label}: expected 1 match, got {n}")
+    return new
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--site", required=True, help="site root, e.g. /www/wwwroot/hbqmx.eu.org")
+    ap.add_argument("--article", required=True, help="article JSON path")
+    ap.add_argument("--no-chown", action="store_true")
+    args = ap.parse_args()
+
+    with open(args.article, encoding="utf-8") as f:
+        article = json.load(f)
+    date = article["date"]  # YYYY-MM-DD
+    mm_dd = date[5:]
+    title = article["title"]
+    desc = article["description"]
+    keywords = article["keywords"]
+
+    news_path = os.path.join(args.site, "pages", "news-01.html")
+    with open(news_path, encoding="utf-8") as f:
+        news = f.read()
+
+    m = re.search(r"<h1>(.*?)</h1>", news, re.S)
+    if not m:
+        raise SystemExit("FAIL: no <h1> in news-01.html")
+    old_title = m.group(1)
+
+    # --- news-01.html itself ---
+    news = sub_once(r"<title>.*?</title>",
+                    f"<title>{esc(title)}{SITE_SUFFIX}</title>", news, "title tag")
+    news = sub_once(r'(<meta name="keywords" content=")[^"]*(")',
+                    lambda m: m.group(1) + esc(keywords) + m.group(2), news, "keywords")
+    news = sub_once(r'(<meta name="description" content=")[^"]*(")',
+                    lambda m: m.group(1) + esc(desc) + m.group(2), news, "description")
+    news = sub_once(r'(<meta property="og:title" content=")[^"]*(")',
+                    lambda m: m.group(1) + esc(title) + esc(SITE_SUFFIX) + m.group(2),
+                    news, "og:title")
+    news = sub_once(r'(<meta property="og:description" content=")[^"]*(")',
+                    lambda m: m.group(1) + esc(desc) + m.group(2), news, "og:description")
+    news = sub_once(r'(<meta property="og:image:alt" content=")[^"]*(")',
+                    lambda m: m.group(1) + esc(title) + esc(SITE_SUFFIX) + m.group(2),
+                    news, "og:image:alt")
+    news = sub_once(r'(<meta name="twitter:title" content=")[^"]*(")',
+                    lambda m: m.group(1) + esc(title) + esc(SITE_SUFFIX) + m.group(2),
+                    news, "twitter:title")
+    news = sub_once(r'(<meta name="twitter:description" content=")[^"]*(")',
+                    lambda m: m.group(1) + esc(desc) + m.group(2), news, "twitter:description")
+    # JSON-LD: breadcrumb name + headline + dates (single-line script)
+    news = sub_once(r'("name":")' + re.escape(old_title) + r'(")',
+                    lambda m: m.group(1) + title + m.group(2), news, "json-ld breadcrumb")
+    news = sub_once(r'("headline":")' + re.escape(old_title) + r'(")',
+                    lambda m: m.group(1) + title + m.group(2), news, "json-ld headline")
+    news = sub_once(r'"datePublished":"[^"]*","dateModified":"[^"]*"',
+                    f'"datePublished":"{date}","dateModified":"{date}"', news, "json-ld dates")
+    news = sub_once(r"<h1>.*?</h1>", f"<h1>{esc(title)}</h1>", news, "h1")
+    news = sub_once(r"发布时间：\d{4}-\d{2}-\d{2}", f"发布时间：{date}", news, "publish date")
+    # article body: from <div class="lead"> to the srcnote close before </article>
+    news, n = re.subn(r'<div class="lead">.*?</div>\s*</article>',
+                      body_html(article) + "\n    </article>", news, count=1, flags=re.S)
+    if n != 1:
+        raise SystemExit(f"FAIL: article body: expected 1 match, got {n}")
+    with open(news_path, "w", encoding="utf-8") as f:
+        f.write(news)
+    changed = [news_path]
+
+    # --- sweep old title into other pages ---
+    for rel in SWEEP_FILES:
+        p = os.path.join(args.site, rel)
+        with open(p, encoding="utf-8") as f:
+            text = f.read()
+        if old_title not in text:
+            continue
+        text = text.replace(old_title, title)
+        if rel == "index.html":
+            # update the date shown next to the news-01 link
+            text = sub_once(
+                r'(<time[^>]*>)(\d{2}-\d{2})(</time><a[^>]*href="pages/news-01.html")',
+                lambda m: m.group(1) + mm_dd + m.group(3), text, "index news date")
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(text)
+        changed.append(p)
+
+    # --- sitemap.xml: lastmod + changefreq for news-01 ---
+    sm_path = os.path.join(args.site, "sitemap.xml")
+    with open(sm_path, encoding="utf-8") as f:
+        sm = f.read()
+    m = re.search(r"<url><loc>https://hbqmx\.eu\.org/pages/news-01\.html</loc>"
+                  r"<lastmod>[^<]*</lastmod><changefreq>[^<]*</changefreq>",
+                  sm)
+    if not m:
+        raise SystemExit("FAIL: news-01 entry not found in sitemap.xml")
+    sm = sm.replace(m.group(0),
+                    f"<url><loc>https://hbqmx.eu.org/pages/news-01.html</loc>"
+                    f"<lastmod>{date}</lastmod><changefreq>daily</changefreq>")
+    with open(sm_path, "w", encoding="utf-8") as f:
+        f.write(sm)
+    changed.append(sm_path)
+
+    # --- verify: old title gone everywhere, new title present ---
+    for rel in ["pages/news-01.html"] + SWEEP_FILES:
+        p = os.path.join(args.site, rel)
+        with open(p, encoding="utf-8") as f:
+            text = f.read()
+        if old_title in text:
+            raise SystemExit(f"FAIL: old title still in {rel}")
+    if title not in open(news_path, encoding="utf-8").read():
+        raise SystemExit("FAIL: new title missing from news-01.html")
+
+    # --- permissions (root only): www-owned 644, like the rest of the site ---
+    if not args.no_chown and os.geteuid() == 0:
+        subprocess.run(["chown", "www:www"] + changed, check=True)
+        subprocess.run(["chmod", "644"] + changed, check=True)
+
+    print(f"OK {date} {title}")
+    for p in changed:
+        print("  wrote " + os.path.relpath(p, args.site))
+
+
+if __name__ == "__main__":
+    main()

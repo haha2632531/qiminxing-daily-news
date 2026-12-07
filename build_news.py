@@ -16,6 +16,7 @@ After a successful run, files it wrote are chown www:www + chmod 644 when
 run as root (safe no-op otherwise); pass --no-chown to skip.
 """
 import argparse
+import datetime
 import html as htmlmod
 import json
 import os
@@ -83,6 +84,29 @@ def main():
         raise SystemExit("FAIL: no <h1> in news-01.html")
     old_title = m.group(1)
 
+    # --- 扫尾用的旧标题 ---
+    # 正常情况：news-01 还是昨天的文章，old_title 就是要替换掉的旧标题。
+    # 直推模式：06:00 已把当天文章推上线，news-01 已是当天文章
+    # （old_title == title），首页/侧边栏里留的还是昨天的标题，
+    # 所以改从昨天的文章 JSON 取扫尾标题；取不到再从首页的 news-01
+    # 链接里现取。
+    sweep_title = old_title
+    if old_title == title:
+        prev = (datetime.date.fromisoformat(date)
+                - datetime.timedelta(days=1)).isoformat()
+        prev_path = os.path.join(
+            os.path.dirname(os.path.abspath(args.article)), prev + ".json")
+        if os.path.exists(prev_path):
+            with open(prev_path, encoding="utf-8") as f:
+                sweep_title = json.load(f)["title"]
+        else:
+            idx = os.path.join(args.site, "index.html")
+            with open(idx, encoding="utf-8") as f:
+                im = re.search(r'href="pages/news-01\.html"[^>]*>(.*?)</a>',
+                               f.read(), re.S)
+            if im:
+                sweep_title = htmlmod.unescape(im.group(1).strip())
+
     # --- news-01.html itself ---
     news = sub_once(r"<title>.*?</title>",
                     f"<title>{esc(title)}{SITE_SUFFIX}</title>", news, "title tag")
@@ -126,9 +150,9 @@ def main():
         p = os.path.join(args.site, rel)
         with open(p, encoding="utf-8") as f:
             text = f.read()
-        if old_title not in text:
+        if sweep_title not in text:
             continue
-        text = text.replace(old_title, title)
+        text = text.replace(sweep_title, title)
         if rel == "index.html":
             # update the date shown next to the news-01 link
             text = sub_once(
@@ -154,13 +178,20 @@ def main():
         f.write(sm)
     changed.append(sm_path)
 
-    # --- verify: old title gone everywhere, new title present ---
-    for rel in ["pages/news-01.html"] + SWEEP_FILES:
+    # --- verify: 旧标题已消失、新标题已就位 ---
+    # 直推模式（old_title == title）时 news-01 本来就应有当天标题，
+    # 只校验扫尾文件里昨天的标题已消失。
+    for rel in SWEEP_FILES:
         p = os.path.join(args.site, rel)
         with open(p, encoding="utf-8") as f:
             text = f.read()
-        if old_title in text:
+        if sweep_title != title and sweep_title in text:
             raise SystemExit(f"FAIL: old title still in {rel}")
+    if old_title != title:
+        with open(news_path, encoding="utf-8") as f:
+            text = f.read()
+        if old_title in text:
+            raise SystemExit("FAIL: old title still in pages/news-01.html")
     if title not in open(news_path, encoding="utf-8").read():
         raise SystemExit("FAIL: new title missing from news-01.html")
 

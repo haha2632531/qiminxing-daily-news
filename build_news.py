@@ -17,6 +17,8 @@ run as root (safe no-op otherwise); pass --no-chown to skip.
 """
 import argparse
 import datetime
+import email.utils
+import glob
 import html as htmlmod
 import json
 import os
@@ -37,6 +39,66 @@ SWEEP_FILES = [
 
 def esc(text):
     return htmlmod.escape(text, quote=False)
+
+
+CST = datetime.timezone(datetime.timedelta(hours=8))
+
+
+def rfc822(date_str):
+    """YYYY-MM-DD -> RFC 822 date at 06:00 CST (daily publish time)."""
+    d = datetime.date.fromisoformat(date_str)
+    dt = datetime.datetime(d.year, d.month, d.day, 6, 0, tzinfo=CST)
+    return email.utils.format_datetime(dt)
+
+
+def build_rss(article, article_path):
+    """RSS 2.0 feed from the articles/ archive, latest 20 items.
+
+    news-01.html is replaced daily and old articles have no URL of their
+    own, so every item links to news-01.html and carries a unique
+    date-based guid (isPermaLink=false). The feed keeps each day's title,
+    date and summary; clicking an older item lands on the current
+    news-01 article.
+    """
+    articles_dir = os.path.dirname(os.path.abspath(article_path))
+    items = {}
+    for p in glob.glob(os.path.join(articles_dir, "????-??-??.json")):
+        try:
+            with open(p, encoding="utf-8") as f:
+                a = json.load(f)
+            items[a["date"]] = a
+        except (OSError, ValueError, KeyError):
+            continue
+    items[article["date"]] = article
+    dates = sorted(items, reverse=True)[:20]
+
+    parts = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">',
+        "<channel>",
+        "<title>湖北企民星财税资讯</title>",
+        "<link>https://hbqmx.eu.org/</link>",
+        "<description>湖北企民星财税服务有限公司每日财税资讯：武汉公司注册、"
+        "武汉代理记账、工商变更与税务政策解读。</description>",
+        "<language>zh-CN</language>",
+        f"<lastBuildDate>{rfc822(dates[0])}</lastBuildDate>",
+        '<atom:link href="https://hbqmx.eu.org/rss.xml" rel="self" '
+        'type="application/rss+xml"/>',
+    ]
+    for d in dates:
+        a = items[d]
+        parts += [
+            "<item>",
+            f"<title>{esc(a['title'])}</title>",
+            "<link>https://hbqmx.eu.org/pages/news-01.html</link>",
+            f'<guid isPermaLink="false">urn:hbqmx:news:{d}</guid>',
+            f"<pubDate>{rfc822(d)}</pubDate>",
+            f"<description>{esc(a.get('description') or a.get('lead', ''))}"
+            "</description>",
+            "</item>",
+        ]
+    parts += ["</channel>", "</rss>", ""]
+    return "\n".join(parts)
 
 
 def body_html(article):
@@ -127,6 +189,9 @@ def main():
                     news, "twitter:title")
     news = sub_once(r'(<meta name="twitter:description" content=")[^"]*(")',
                     lambda m: m.group(1) + esc(desc) + m.group(2), news, "twitter:description")
+    news = sub_once(r'(<meta name="twitter:image:alt" content=")[^"]*(")',
+                    lambda m: m.group(1) + esc(title) + esc(SITE_SUFFIX) + m.group(2),
+                    news, "twitter:image:alt")
     # JSON-LD: breadcrumb name + headline + dates (single-line script)
     news = sub_once(r'("name":")' + re.escape(old_title) + r'(")',
                     lambda m: m.group(1) + title + m.group(2), news, "json-ld breadcrumb")
@@ -177,6 +242,12 @@ def main():
     with open(sm_path, "w", encoding="utf-8") as f:
         f.write(sm)
     changed.append(sm_path)
+
+    # --- rss.xml: regenerate from the articles archive ---
+    rss_path = os.path.join(args.site, "rss.xml")
+    with open(rss_path, "w", encoding="utf-8") as f:
+        f.write(build_rss(article, args.article))
+    changed.append(rss_path)
 
     # --- verify: 旧标题已消失、新标题已就位 ---
     # 直推模式（old_title == title）时 news-01 本来就应有当天标题，

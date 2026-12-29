@@ -154,20 +154,22 @@ def main():
     # 链接里现取。
     sweep_title = old_title
     if old_title == title:
-        prev = (datetime.date.fromisoformat(date)
-                - datetime.timedelta(days=1)).isoformat()
-        prev_path = os.path.join(
-            os.path.dirname(os.path.abspath(args.article)), prev + ".json")
-        if os.path.exists(prev_path):
-            with open(prev_path, encoding="utf-8") as f:
-                sweep_title = json.load(f)["title"]
-        else:
-            idx = os.path.join(args.site, "index.html")
-            with open(idx, encoding="utf-8") as f:
-                im = re.search(r'href="pages/news-01\.html"[^>]*>(.*?)</a>',
-                               f.read(), re.S)
-            if im:
-                sweep_title = htmlmod.unescape(im.group(1).strip())
+        # 首页链接里现挂的标题才是要扫掉的（加更会覆盖昨天 articles
+        # 里的 JSON，按昨天文件取标题会取错、首页就跳过不更新）。
+        idx = os.path.join(args.site, "index.html")
+        with open(idx, encoding="utf-8") as f:
+            im = re.search(r'href="pages/news-01\.html"[^>]*>(.*?)</a>',
+                           f.read(), re.S)
+        if im:
+            sweep_title = htmlmod.unescape(im.group(1).strip())
+        if sweep_title == title:
+            prev = (datetime.date.fromisoformat(date)
+                    - datetime.timedelta(days=1)).isoformat()
+            prev_path = os.path.join(
+                os.path.dirname(os.path.abspath(args.article)), prev + ".json")
+            if os.path.exists(prev_path):
+                with open(prev_path, encoding="utf-8") as f:
+                    sweep_title = json.load(f)["title"]
 
     # --- news-01.html itself ---
     news = sub_once(r"<title>.*?</title>",
@@ -265,6 +267,9 @@ def main():
             raise SystemExit("FAIL: old title still in pages/news-01.html")
     if title not in open(news_path, encoding="utf-8").read():
         raise SystemExit("FAIL: new title missing from news-01.html")
+    if title not in open(os.path.join(args.site, "index.html"),
+                         encoding="utf-8").read():
+        raise SystemExit("FAIL: new title missing from index.html")
 
     # --- permissions (root only): www-owned 644, like the rest of the site ---
     if not args.no_chown and os.geteuid() == 0:

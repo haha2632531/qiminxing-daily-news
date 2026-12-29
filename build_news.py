@@ -213,21 +213,28 @@ def main():
     changed = [news_path]
 
     # --- sweep old title into other pages ---
+    # 不按旧标题文本匹配（侧边栏可能停在好几天前的标题、加更会覆盖
+    # 昨天 JSON，文本对不上就静默跳过）；直接把所有指向 news-01 的
+    # 链接文字换成当天标题。
     for rel in SWEEP_FILES:
         p = os.path.join(args.site, rel)
         with open(p, encoding="utf-8") as f:
             text = f.read()
-        if sweep_title not in text:
-            continue
-        text = text.replace(sweep_title, title)
+        new_text, n = re.subn(
+            r'(<a[^>]*href="(?:pages/)?news-01\.html"[^>]*>)[^<]*(</a>)',
+            lambda m: m.group(1) + esc(title) + m.group(2), text)
+        if sweep_title != title:
+            new_text = new_text.replace(sweep_title, title)
         if rel == "index.html":
             # update the date shown next to the news-01 link
-            text = sub_once(
+            new_text = sub_once(
                 r'(<time[^>]*>)(\d{2}-\d{2})(</time><a[^>]*href="pages/news-01.html")',
-                lambda m: m.group(1) + mm_dd + m.group(3), text, "index news date")
-        with open(p, "w", encoding="utf-8") as f:
-            f.write(text)
-        changed.append(p)
+                lambda m: m.group(1) + mm_dd + m.group(3), new_text,
+                "index news date")
+        if new_text != text:
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(new_text)
+            changed.append(p)
 
     # --- sitemap.xml: lastmod + changefreq for news-01 ---
     sm_path = os.path.join(args.site, "sitemap.xml")
@@ -260,6 +267,8 @@ def main():
             text = f.read()
         if sweep_title != title and sweep_title in text:
             raise SystemExit(f"FAIL: old title still in {rel}")
+        if "news-01.html" in text and title not in text:
+            raise SystemExit(f"FAIL: new title missing from {rel}")
     if old_title != title:
         with open(news_path, encoding="utf-8") as f:
             text = f.read()
